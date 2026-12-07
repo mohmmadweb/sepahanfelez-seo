@@ -59,23 +59,42 @@ def publish_site(site_dir):
     return "gh-pages"
 
 
+def backup_enabled():
+    return os.environ.get("SF_BACKUP_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
 def backup(keep_days=14):
-    """config/ + data/ → encrypted tarball → Drive (rclone), keeping the last `keep_days`."""
+    """config/ + data/ → encrypted tarball → Drive (rclone), keeping the last `keep_days` on Drive.
+
+    Off unless SF_BACKUP_ENABLED=true (turned off 1405/09/16: the daily backup was loading the server).
+    When on it is kept light: product photos are left out (they are a mirror of the owner's Drive folder
+    and come back with one sync), it runs at low CPU/disk priority, and no copy stays on this disk once
+    Drive has it — the old .backup folder had grown to 6.5 GB."""
+    if not backup_enabled():
+        return "off (SF_BACKUP_ENABLED=false)"
     key = os.environ.get("SF_STATE_KEY")
     remote = os.environ.get("RCLONE_REMOTE", "gdrive:")
     if not key:
         return "skipped: SF_STATE_KEY missing"
-    blob = vault.encrypt_bytes(vault.tar_dirs([CONFIG, DATA], ROOT), key)
+    try:
+        os.nice(15)
+        subprocess.run(["ionice", "-c3", "-p", str(os.getpid())], capture_output=True, timeout=10)
+    except Exception:                                                  # noqa: BLE001
+        pass
+    blob = vault.encrypt_bytes(vault.tar_dirs([CONFIG, DATA], ROOT, exclude=[os.path.join(DATA, "photos")]), key)
     local = os.path.join(os.path.dirname(DATA), ".backup")
     os.makedirs(local, exist_ok=True)
     name = f"state-{date.today().isoformat()}.enc"
     path = os.path.join(local, name)
     with open(path, "wb") as fh:
         fh.write(blob)
+    del blob
     dest = f"{remote}Backups/sepahanfelez-seo/"
-    r = subprocess.run(["rclone", "copyto", path, dest + name], capture_output=True, text=True, timeout=300)
-    old = (date.today() - timedelta(days=keep_days)).isoformat()
-    for f in os.listdir(local):
-        if f.startswith("state-") and f[6:16] < old:
+    r = subprocess.run(["rclone", "copyto", "--bwlimit", "4M", path, dest + name], capture_output=True, text=True, timeout=900)
+    for f in os.listdir(local):                       # nothing stays here once Drive has it (a failed upload keeps only today's)
+        if f.startswith("state-") and (r.returncode == 0 or f != name):
             os.remove(os.path.join(local, f))
+    if r.returncode == 0:
+        subprocess.run(["rclone", "delete", dest, "--min-age", f"{keep_days}d", "--include", "state-*.enc"],
+                       capture_output=True, text=True, timeout=300)
     return f"{dest}{name}" if r.returncode == 0 else f"drive upload failed: {r.stderr.strip()[-200:]}"

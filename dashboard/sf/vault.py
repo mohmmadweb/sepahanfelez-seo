@@ -42,12 +42,15 @@ def decrypt_json(blob, passphrase):
     return json.loads(decrypt_bytes(blob, passphrase).decode("utf-8"))
 
 
-def tar_dirs(paths, root):
+def tar_dirs(paths, root, exclude=()):
+    """gzip tarball of paths; anything under one of `exclude` (paths) is left out."""
+    skip = tuple(os.path.abspath(e) for e in exclude)
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=6) as tar:
         for p in paths:
             if os.path.exists(p):
-                tar.add(p, arcname=os.path.relpath(p, root))
+                tar.add(p, arcname=os.path.relpath(p, root),
+                        filter=lambda ti: None if skip and os.path.join(root, ti.name).startswith(skip) else ti)
     return buf.getvalue()
 
 
