@@ -228,6 +228,15 @@ def _linkedin(kind, target, text, media, link):
 SAVED_NAMES = ["Saved Messages", "پیام‌های ذخیره‌شده", "پیام های ذخیره شده", "ذخیره شده", "Saved"]
 
 
+def _must_be_in(page, net, seconds=60):
+    """Signed out → NotLoggedIn (publishing waits for a sign-in). Did not load → NotLoaded (tried again in minutes)."""
+    st = L._state(page, net, seconds)
+    if st is None:
+        raise L.NotLoaded(f"{L.WEB[net]['fa']} کامل باز نشد")
+    if not st:
+        raise NotLoggedIn(f"{L.WEB[net]['fa']} وارد نشده است.")
+
+
 def _web(net, kind, target, text, media, link):
     """Bale/Eitaa/Rubika/WhatsApp through their web apps. Selectors are best-known; the first real
     send from the dashboard is the test, and every send leaves a screenshot in the job log."""
@@ -258,16 +267,14 @@ def _web(net, kind, target, text, media, link):
                 try:                                   # WhatsApp loads the chats for ~25 s after opening
                     box.wait_for(timeout=75000)
                 except Exception:                      # noqa: BLE001
-                    if not L._logged_in(page, net) and page.locator("canvas").count():
-                        raise NotLoggedIn("واتساپ وارد نشده است (QR نشان می‌دهد).")
+                    _must_be_in(page, net, 10)
                     raise RuntimeError("گفتگوی واتساپ باز نشد")
             else:
-                page.goto(cfg["url"], wait_until="domcontentloaded")
-                page.wait_for_timeout(10000)
-                if not L._logged_in(page, net):
-                    raise NotLoggedIn(f"{cfg['fa']} وارد نشده است.")
+                L._open(page, net)
+                _must_be_in(page, net)
                 _open_chat(page, net, target)
-                box = L._first_visible(page, [".input-message-input[contenteditable=true]", "footer [contenteditable=true]",
+                box = L._first_visible(page, [".input-message-input[contenteditable=true]", ".composer_rich_textarea[contenteditable=true]",
+                                              "footer [contenteditable=true]",
                                               "[contenteditable=true][role=textbox]", "textarea"], timeout=20000)
                 if not box:
                     raise RuntimeError("جعبه‌ی پیام پیدا نشد")
@@ -279,6 +286,21 @@ def _web(net, kind, target, text, media, link):
                     if not btn.count() or not btn.is_visible():
                         break
                 wa_sent = not (btn.count() and btn.is_visible())
+            elif media and net == "eitaa":
+                page.locator(".chat .attach-file").first.click()          # attach menu → «عکس یا ویدئو» → file chooser
+                page.wait_for_timeout(900)
+                with page.expect_file_chooser(timeout=10000) as fc:
+                    page.locator(".attach-file .btn-menu-item, .btn-menu.active .btn-menu-item").first.click()
+                fc.value.set_files(media if _is_video(media) else _jpeg(media))
+                pop = page.locator(".popup-send-photo")
+                pop.first.wait_for(state="visible", timeout=20000)
+                cap = pop.locator(".input-message-input[contenteditable=true]").first
+                if text and cap.count():
+                    cap.click()
+                    page.keyboard.insert_text(text)
+                page.wait_for_timeout(1200)
+                pop.locator(".btn-primary, .btn-send").first.click()
+                pop.first.wait_for(state="hidden", timeout=40000)
             elif media:
                 files = page.locator("input[type=file]")
                 if files.count() == 0:
@@ -288,7 +310,7 @@ def _web(net, kind, target, text, media, link):
                             page.locator(sel).first.click()
                             page.wait_for_timeout(800)
                             break
-                inp = page.locator("input[type=file][accept*=image], input[type=file]").first
+                inp = page.locator("input[type=file][accept*=image], input[type=file][accept*='.jpg'], input[type=file]").first
                 inp.set_input_files(media)
                 page.wait_for_timeout(3000)
                 cap = L._first_visible(page, [".popup-send-photo .input-message-input[contenteditable=true]",
@@ -367,11 +389,9 @@ def _whatsapp_status(media, text=""):
         ctx = L._browser(p, "whatsapp")
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
-            page.goto("https://web.whatsapp.com/", wait_until="domcontentloaded")
-            try:
-                page.locator("#pane-side").wait_for(timeout=75000)
-            except Exception:                                          # noqa: BLE001
-                raise NotLoggedIn("واتساپ وارد نشده است.")
+            L._open(page, "whatsapp")
+            _must_be_in(page, "whatsapp", 80)
+            page.locator("#pane-side").wait_for(timeout=30000)
             page.locator("[aria-label=Status]").first.click()
             page.locator("[aria-label='Add status']").first.wait_for(timeout=20000)
             page.wait_for_timeout(2000)
@@ -397,9 +417,8 @@ def _bale_me_uid(page):
     if os.path.exists(f):
         return open(f, encoding="utf-8").read().strip()
     page.goto("https://web.bale.ai/chat", wait_until="domcontentloaded")
-    page.wait_for_timeout(9000)
-    if not L._logged_in(page, "bale"):
-        raise NotLoggedIn("بله وارد نشده است.")
+    _must_be_in(page, "bale")
+    page.wait_for_timeout(3000)
     page.locator("[aria-label=profile]").first.click(force=True)
     page.wait_for_timeout(1500)
     page.get_by_text("فضای شخصی", exact=True).first.click(force=True)
@@ -423,9 +442,8 @@ def _bale_send(target, text, media, shot):
         try:
             uid = _bale_me_uid(page)
             page.goto(f"https://web.bale.ai/chat?uid={uid}", wait_until="domcontentloaded")
-            page.wait_for_timeout(8000)
-            if not L._logged_in(page, "bale"):
-                raise NotLoggedIn("بله وارد نشده است.")
+            _must_be_in(page, "bale")
+            page.wait_for_timeout(3000)
             if media:
                 page.locator("input[type=file]").first.set_input_files(_jpeg(media) if not _is_video(media) else media)
                 cap = page.locator("textarea[aria-label='توضیحات فایل']").first
@@ -462,9 +480,8 @@ def _bale_story(media, text=""):
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
             page.goto("https://web.bale.ai/chat", wait_until="domcontentloaded")
-            page.wait_for_timeout(10000)
-            if not L._logged_in(page, "bale"):
-                raise NotLoggedIn("بله وارد نشده است.")
+            _must_be_in(page, "bale")
+            page.wait_for_timeout(4000)
             page.locator("svg[aria-label='AddStatus-icon']").first.click(timeout=15000, force=True)
             page.wait_for_timeout(1500)
             with page.expect_file_chooser(timeout=10000) as fc:
@@ -496,10 +513,41 @@ def _bale_story(media, text=""):
             ctx.close()
 
 
+def _open_self_chat(page, net):
+    """The account's own «پیام‌های ذخیره‌شده», opened by the account's own id and checked before anything is typed.
+    Never through search: public channels with that very name come up there (seen on Bale)."""
+    if net == "eitaa":
+        my = page.evaluate("async()=>{const r=window.rootScope; if(!r) return null; return String(r.myId || await r.managers.rootScope.getMyId() || '')}")
+        if not my:
+            raise RuntimeError("شناسه‌ی خود حساب در ایتا پیدا نشد")
+        page.evaluate("id=>{location.hash='#'+id}", my)
+        ok = "id=>[...document.querySelectorAll('.chat .chat-info [data-peer-id], .chat .topbar [data-peer-id]')].some(e=>e.offsetParent && e.dataset.peerId===id)"
+        try:
+            page.wait_for_function(ok, arg=my, timeout=20000)
+        except Exception:                                              # noqa: BLE001
+            raise RuntimeError("گفتگوی «پیام‌های ذخیره‌شده»ی ایتا باز نشد (چیزی فرستاده نشد)")
+        page.wait_for_timeout(1500)
+        return
+    guid = page.evaluate("""()=>{for(const k of Object.keys(localStorage)){
+        const m=(localStorage.getItem(k)||'').match(/"user_guid"\\s*:\\s*"(u0[0-9A-Za-z]{20,40})"/); if(m) return m[1];} return null}""")
+    if guid:
+        page.evaluate("g=>{location.hash='#c='+g}", guid)
+    else:
+        own = page.locator("[class*=rbico-saved]:visible").first
+        if not own.count():
+            page.locator(".sidebar-tools-button, .btn-menu-toggle").first.click(timeout=8000)
+            page.wait_for_timeout(1000)
+        page.locator("[class*=rbico-saved]:visible").first.click(timeout=8000)
+    try:                                                   # the open chat's own header must carry the «saved» avatar
+        page.locator(".chat-info [class*=rbico-saved], .topbar [class*=rbico-saved]").first.wait_for(state="visible", timeout=15000)
+    except Exception:                                                  # noqa: BLE001
+        raise RuntimeError("گفتگوی «پیام‌های ذخیره‌شده»ی روبیکا باز نشد (چیزی فرستاده نشد)")
+    page.wait_for_timeout(1500)
+
+
 def _open_chat(page, net, target):
     if target == "me" and net in ("eitaa", "rubika"):
-        # never through search: public channels named «پیام‌های ذخیره‌شده» come up there (seen on Bale)
-        raise RuntimeError(f"مسیر امن «پیام‌های ذخیره‌شده» در {L.WEB[net]['fa']} هنوز تنظیم نشده؛ بعد از اولین ورود ساخته می‌شود")
+        return _open_self_chat(page, net)
     if target == "me":
         names = SAVED_NAMES
     else:

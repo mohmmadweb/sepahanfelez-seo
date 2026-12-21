@@ -206,7 +206,7 @@ def _linkedin(run, public):
 def _web(net, run, public):
     story, _ = _assets()
     stamp = _now().strftime("%Y/%m/%d %H:%M")
-    ok = run.step("auth", lambda: "وارد است" if L.check_web(net) else (_ for _ in ()).throw(actions.NotLoggedIn("وارد نیست")))
+    ok = run.step("auth", lambda: "وارد است" if L.check_web(net, locked=True) else (_ for _ in ()).throw(actions.NotLoggedIn("وارد نیست")))
     if not ok:
         return
 

@@ -321,7 +321,8 @@ def _gate(text, extra_allowed=()):
     digits = text.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
     phones = {re.sub(r"\D", "", m) for m in re.findall(r"0\d{2,3}[\s\-]?\d{3,4}[\s\-]?\d{4}|09\d{9}", digits)}
     price = re.findall(r"\d[\d,٬\.]*\s*(?:ریال|تومان)", digits)
-    informal = [w for w in ("میشه", "نمیشه", "اینو", "اونو", "چیه", "داری؟", "هستش", "بزنید رو", "رو ببینید") if w in text]
+    informal = [w for w in ("میشه", "نمیشه", "اینو", "اونو", "چیه", "داری؟", "هستش", "بزنید رو", "رو ببینید")
+                if re.search(r"(?<![\u0600-\u06FF])" + re.escape(w) + r"(?![\u0600-\u06FF])", text)]    # whole words: «همیشه» is fine
     checks = [("فقط شماره‌های شرکت", phones <= articles.allowed_phones(), "، ".join(phones - articles.allowed_phones())),
               ("بدون «کارگاه» (ما کارخانه‌ایم)", "کارگاه" not in text, ""),
               ("لحن رسمی", not informal and "!!" not in text, "، ".join(informal)),
@@ -591,6 +592,8 @@ def publish(q, say=print, force=False, nets=None):
             if type(exc).__name__ == "Blocked":        # daily cap full or a 24h platform pause: not a failure, another day
                 q["results"][net] = {"status": "waiting", "detail": f"{exc} — دوباره زمان‌بندی می‌شود", "at": _now()}
                 q["retry_at"] = None
+            elif type(exc).__name__ == "NotLoaded":    # the app did not open, nothing was sent: again in two minutes
+                q["results"][net] = {"status": "waiting", "detail": f"{exc} — دوباره امتحان می‌شود", "at": _now()}
             elif type(exc).__name__ == "NotLoggedIn":  # the session ended between the check and the send
                 q["results"][net] = {"status": "waiting", "at": _now(),
                                      "detail": "حساب وسط کار بیرون افتاد — بعد از ورود دوباره زمان‌بندی و منتشر می‌شود"}

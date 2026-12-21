@@ -16,6 +16,7 @@ same thing as a browser tab left logged in. Telegram uses its official client AP
 account never looks like it is logging in from a new phone every day.
 """
 
+import contextlib
 import getpass
 import json
 import os
@@ -138,9 +139,64 @@ def save_status(net, ok, detail=""):
 # ------------------------------------------------------------------ web messengers
 def _browser(p, net):
     cfg = WEB[net]
-    return p.chromium.launch_persistent_context(
+    ctx = p.chromium.launch_persistent_context(
         profile_dir(net), headless=True, user_agent=UA, locale=cfg["locale"],
         viewport={"width": 1280, "height": 860}, timezone_id="Asia/Tehran")
+    try:
+        # These apps keep the sign-in in IndexedDB, which Chromium treats as disposable: on a nearly full disk it
+        # deletes it, and the account is «signed out» (WhatsApp, 2026-11 on the old server at 96 %). Durable storage
+        # is never evicted; Chromium forgets this grant on exit, so it is given at every launch.
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        ctx.new_cdp_session(page).send("Browser.setPermission",
+                                       {"permission": {"name": "persistent-storage"}, "setting": "granted"})
+    except Exception:                                                  # noqa: BLE001
+        pass
+    return ctx
+
+
+class NotLoaded(RuntimeError):
+    """The app did not finish loading (network, slow start): says nothing about the sign-in."""
+
+
+def _session_lock(net, wait_sec=300):
+    """One browser per account profile at a time (publishing, checks and sign-ins share it)."""
+    import safety
+    return safety.lock(f"{net}-{_acct(net)['id']}", wait_sec=wait_sec)
+
+
+def _open(page, net):
+    """Open the app, twice if the first load fails."""
+    for attempt in (1, 2):
+        try:
+            page.goto(WEB[net]["url"], wait_until="domcontentloaded", timeout=45000)
+            return
+        except Exception as exc:                                       # noqa: BLE001
+            if attempt == 2:
+                raise NotLoaded(f"{WEB[net]['fa']} باز نشد: {str(exc).splitlines()[0][:120]}")
+            page.wait_for_timeout(4000)
+
+
+def _login_form(page, net):
+    cfg = WEB[net]
+    if cfg.get("login_url") and cfg["login_url"] in page.url:
+        return True
+    try:
+        return page.locator(cfg["login_marker"]).first.is_visible(timeout=300)
+    except Exception:                                                  # noqa: BLE001
+        return False
+
+
+def _state(page, net, seconds=60):
+    """True: chats are on screen. False: the sign-in form stayed on screen for ~6 s. None: neither appeared."""
+    end, form = time.time() + seconds, 0
+    while time.time() < end:
+        if _logged_in(page, net):
+            return True
+        form = form + 1 if _login_form(page, net) else 0
+        if form >= 4:
+            return False
+        page.wait_for_timeout(2000)
+    return None
 
 
 def _logged_in(page, net):
@@ -223,7 +279,9 @@ def _code_and_password(page, net, shot, seconds=60):
     _dismiss(page)
     where = re.search(r"[^.\n]*(?:ارسال شد|ارسال شده|ارسال گردید|sent)[^.\n]*", page.inner_text("body"))
     if where:
-        say(f"پیام {WEB[net]['fa']}: «{where.group(0).strip()}» — کد داخل خود اپ {WEB[net]['fa']} می‌آید (پیامک نیست)؛ اگر چند کد آمده، جدیدترین را بزنید.")
+        how = where.group(0).strip()
+        tail = "کد پیامک می‌شود" if re.search(r"پیامک|SMS", how) else f"کد داخل خود اپ {WEB[net]['fa']} روی گوشی می‌آید (پیامک نیست)"
+        say(f"پیام {WEB[net]['fa']}: «{how}» — {tail}؛ اگر چند کد آمده، جدیدترین را بزنید.")
     for attempt in range(3):
         code = _ask_code(net) if attempt == 0 else IO.ask(f"{WEB[net]['fa']} گفت کد نامعتبر است؛ جدیدترین کدی را که در اپ {WEB[net]['fa']} آمده وارد کنید")
         _dismiss(page)
@@ -279,12 +337,17 @@ def login_web(net):
     if not phone:
         sys.exit("برای این حساب شماره ثبت نشده است.")
     shot = os.path.join(profile_dir(net), "last.png")
-    with sync_playwright() as p:
+    say(f"باز کردن {cfg['fa']}… (تا یک دقیقه)")
+    with _session_lock(net, 120), sync_playwright() as p:
         ctx = _browser(p, net)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(cfg["url"], wait_until="domcontentloaded")
-        page.wait_for_timeout(8000)
-        if _logged_in(page, net):
+        _open(page, net)
+        st = _state(page, net, 75)
+        if st is None:
+            page.screenshot(path=shot)
+            ctx.close()
+            raise NotLoaded(f"صفحه‌ی {cfg['fa']} کامل باز نشد؛ یک دقیقه‌ی دیگر دوباره «ورود» را بزنید.")
+        if st:
             say(f"✓ {cfg['fa']}: از قبل وارد شده‌اید.")
             save_status(net, True, "session ok")
             ctx.close()
@@ -370,18 +433,26 @@ def _whatsapp_qr(ctx, page, shot, seconds=240):
     return ok
 
 
-def check_web(net):
+def check_web(net, locked=False):
+    """Read-only: opens the app and looks. Raises NotLoaded when it cannot tell — a slow network must never be
+    recorded as «signed out», because publishing stops for a signed-out account."""
     from playwright.sync_api import sync_playwright
     if not has_session(net):
         save_status(net, False, "no session")
         return False
-    with sync_playwright() as p:
+    with (contextlib.nullcontext() if locked else _session_lock(net)), sync_playwright() as p:
         ctx = _browser(p, net)
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(WEB[net]["url"], wait_until="domcontentloaded")
-        page.wait_for_timeout(10000)               # let client-side redirects (→ /login) happen first
-        ok = _wait_logged_in(page, net, 60 if net == "whatsapp" else 20)    # WhatsApp loads its chats for ~25 s
-        ctx.close()
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            _open(page, net)
+            page.wait_for_timeout(4000)               # let client-side redirects (→ /login) happen first
+            ok = _state(page, net, 80 if net == "whatsapp" else 60)
+            if ok:
+                page.wait_for_timeout(3000)           # let the app write its session state before closing
+        finally:
+            ctx.close()
+    if ok is None:
+        raise NotLoaded(f"{WEB[net]['fa']} کامل باز نشد")
     save_status(net, ok, "session ok" if ok else "logged out")
     return ok
 
@@ -412,10 +483,28 @@ def ensure_telegram_keys():
     if not phone:
         sys.exit("برای این حساب تلگرام شماره ثبت نشده است.")
     say("۱ از ۲ — گرفتن کلید تلگرام از my.telegram.org با همین شماره…")
-    api_id, api_hash = tg_apikeys.fetch(phone, lambda prompt: IO.ask(prompt), say=say)
+    api_id, api_hash = tg_apikeys.fetch(phone, lambda prompt: IO.ask(prompt), say=say,
+                                        store=os.path.join(profile_dir("telegram"), "mytg.json"))
     set_settings({"TELEGRAM_API_ID": api_id, "TELEGRAM_API_HASH": api_hash})
     os.environ["TELEGRAM_API_ID"], os.environ["TELEGRAM_API_HASH"] = api_id, api_hash
     say("✓ کلید تلگرام گرفته و در تنظیمات ذخیره شد. ۲ از ۲ — ورود خود حساب (کد دوم هم در اپ تلگرام می‌آید)…")
+
+
+def retry_telegram_keys():
+    """The daily check: keys Telegram refused earlier, asked again with the saved sign-in (no code). True when they came."""
+    if get("TELEGRAM_API_ID") and get("TELEGRAM_API_HASH"):
+        return False
+    import tg_apikeys
+    from dashboard_env import set_settings
+    try:
+        keys = tg_apikeys.retry(os.path.join(profile_dir("telegram"), "mytg.json"))
+    except Exception:                                                  # noqa: BLE001
+        return False
+    if not keys:
+        return False
+    set_settings({"TELEGRAM_API_ID": keys[0], "TELEGRAM_API_HASH": keys[1]})
+    os.environ["TELEGRAM_API_ID"], os.environ["TELEGRAM_API_HASH"] = keys
+    return True
 
 
 def login_telegram():
@@ -560,7 +649,7 @@ def main():
             sys.exit(f"شبکه‌ی ناشناخته: {net} — یکی از: {' '.join(ALL)}")
     import accounts
     for net in nets:
-        targets = accounts.for_net(net) or [None]
+        targets = ([accounts.default(net)] if cmd == "status" else accounts.for_net(net)) or [None]
         for a in targets:
             use(a)
             who = (a or {}).get("phone") or (a or {}).get("username") or ""
@@ -582,7 +671,8 @@ def main():
             except SystemExit as exc:
                 say(f"✗ {net} {who}: {exc}")
             except Exception as exc:                                   # noqa: BLE001
-                save_status(net, False, f"{type(exc).__name__}: {str(exc)[:160]}")
+                if cmd == "login":                                     # a check that could not run says nothing about the sign-in
+                    save_status(net, False, f"{type(exc).__name__}: {str(exc)[:160]}")
                 say(f"✗ {net} {who}: {type(exc).__name__}: {str(exc)[:200]}")
         use(None)
 

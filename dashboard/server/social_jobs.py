@@ -155,9 +155,10 @@ def start(net, action="login", params=None, account=None):
             job.messages.append(str(exc))
         except Exception as exc:               # noqa: BLE001
             job.ok, job.phase = False, "error"
-            friendly = type(exc).__name__ in ("Blocked", "NotLoggedIn", "ValueError")
+            friendly = type(exc).__name__ in ("Blocked", "NotLoggedIn", "ValueError", "NotLoaded", "TryLater", "RuntimeError", "TimeoutError") \
+                and "Call log" not in str(exc)
             job.messages.append(str(exc) if friendly else f"{type(exc).__name__}: {str(exc)[:240]}")
-            if action != "act":
+            if action not in ("act", "check", "validate"):   # a check that could not run says nothing about the sign-in
                 L.save_status(net, False, f"{type(exc).__name__}")
         finally:
             L.IO = L.TerminalIO()

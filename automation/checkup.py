@@ -21,6 +21,7 @@ sys.path[:0] = [HERE, os.path.join(HERE, "social"), os.path.join(HERE, "site"), 
 
 from sf.util import DATA, read_json, write_json  # noqa: E402
 
+PARTS = ("edge", "site", "google", "news", "social")
 OUT = os.path.join(DATA, "connections.json")
 TEHRAN = timezone(timedelta(hours=3, minutes=30))
 NETS = [("instagram", "اینستاگرام"), ("telegram", "تلگرام"), ("whatsapp", "واتساپ"), ("bale", "بله"),
@@ -57,11 +58,17 @@ def social(prev):
             rows.append(_row(f"acct:{net}", "شبکه‌ها", fa, "missing", "حسابی اضافه نشده",
                              "اتصالات و تنظیمات → «+ افزودن حساب» → «ورود»", prev.get(f"acct:{net}")))
             continue
+        in_use = accounts.default(net)
         for a in mine:
+            if a["id"] != in_use["id"]:                # added but another account is the one publishing: not opened, not a problem
+                rows.append(_row(f"acct:{a['id']}", "شبکه‌ها", f"{fa} — {a.get('label') or a.get('phone') or a['id']}", "standby",
+                                 "کنار گذاشته شده؛ حساب پیش‌فرض این شبکه حساب دیگری است", "", prev.get(f"acct:{a['id']}")))
+                continue
             key = f"acct:{a['id']}"
             name = f"{fa} — {a.get('label') or a.get('username') or a.get('phone') or a['id']}"
             L.use(a)
             try:
+                keys_came = net == "telegram" and L.retry_telegram_keys()
                 fn = {"telegram": L.check_telegram, "instagram": L.check_instagram, "linkedin": L.check_linkedin}.get(net)
                 ok = fn() if fn else L.check_web(net)
                 st = (read_json(os.path.join(DATA, "social_status.json"), {}) or {}).get(a["id"], {})
@@ -87,8 +94,21 @@ def social(prev):
             reason = REASON_FA.get(detail, detail)
             if not ok and not (prev.get(key) or {}).get("last_ok"):
                 reason = "هنوز وارد نشده"                  # never connected: not «signed out»
+            if keys_came:
+                reason = "کلید تلگرام گرفته شد؛ فقط ورود حساب مانده"
             rows.append(_row(key, "شبکه‌ها", name, state, reason, fix, prev.get(key)))
     return rows
+
+
+def edge(prev):
+    """The dashboard's public address, tried the long way round: this server's traffic leaves through Germany, so
+    this really tests that the home modem lets visitors in."""
+    from sf.machines import SERVICES, _url_ok
+    url = next(u for u, _, k in SERVICES if k == "url")
+    ok = _url_ok(url) or _url_ok(url)
+    return [_row("edge", "سایت", "نشانی داشبورد از بیرون", "ok" if ok else "broken",
+                 url if ok else "از اینترنت باز نمی‌شود (پورت ۹۴۴۴ مودم)",
+                 "" if ok else "مودم → Port Mapping: پورت TCP ‏۹۴۴۴ به 192.168.100.149:9444", prev.get("edge"))]
 
 
 # ------------------------------------------------------------------ site panel, Google, Drive, news
@@ -151,14 +171,14 @@ def news_sources(prev):
                  "" if state == "ok" else "منابع در dashboard/config/news_sources.json", prev.get("news"))]
 
 
-def run(parts=("site", "google", "news", "social")):
+def run(parts=PARTS):
     old = read_json(OUT, {}) or {}
     prev = {r["key"]: r for r in old.get("rows", [])}
     rows = {r["key"]: r for r in old.get("rows", [])
-            if not ("social" in parts and r["key"].startswith("acct:")) and r["key"] not in {f"err:{x}" for x in parts}} if parts != ("site", "google", "news", "social") else {}
+            if not ("social" in parts and r["key"].startswith("acct:")) and r["key"] not in {f"err:{x}" for x in parts}} if parts != PARTS else {}
     for name in parts:
         try:
-            for r in {"site": site, "google": google, "news": news_sources, "social": social}[name](prev):
+            for r in {"edge": edge, "site": site, "google": google, "news": news_sources, "social": social}[name](prev):
                 rows[r["key"]] = r
         except Exception as exc:                                        # noqa: BLE001
             rows[f"err:{name}"] = _row(f"err:{name}", "سیستم", f"بررسی {name}", "warn", f"{type(exc).__name__}: {str(exc)[:150]}", "", prev.get(f"err:{name}"))
@@ -170,28 +190,23 @@ def run(parts=("site", "google", "news", "social")):
 
 
 def notify(out, prev, last):
-    """Each broken connection (or a warning that stops publishing) → a message from @sepahanfelezbot to
-    SF_ALERT_MOBILE, repeated every 12 hours while it stays broken; «✅ دوباره سالم» when it is fixed."""
+    """Nothing is sent here: the connections table itself is the first part of the morning report (alert.digest).
+    Healthy again → a noted publishing problem on that network is closed."""
     import alert
-    sent = None
     for r in out["rows"]:
-        key = "conn:" + r["key"]
-        # «could not check» (network) is a passing thing — unless it has lasted a day: then publishing on that
-        # network has been blocked for a day and someone must look (11-19..21 WhatsApp signed out unseen this way)
-        long = bool(r.get("since")) and (_age_h(r["since"]) or 0) >= 24
-        transient = r["state"] == "warn" and (r["key"] == "site" or r["detail"].startswith("بررسی نشد")) and not long
-        never = r["group"] == "شبکه‌ها" and not r.get("last_ok")      # added but not connected yet: the dashboard shows it, no alarm
-        if not never and (r["state"] == "broken" or (r["state"] == "warn" and not transient and r["group"] == "شبکه‌ها")):
-            if alert.send(key, ("اتصال قطع: " if r["state"] == "broken" else "مانع انتشار: ") + r["name"],
-                          r["detail"] + (f" (از {r['since'][:16].replace('T', ' ')})" if r.get("since") else ""), r["fix"], every_h=12):
-                sent = _now()
-        elif r["state"] == "ok":
-            alert.resolved(key, r["name"])
-    return sent or last
+        if r["state"] == "ok":
+            alert.resolved("conn:" + r["key"], r["name"])
+            net = next((n for n, fa in NETS if r["group"] == "شبکه‌ها" and r["name"].startswith(fa)), None)
+            if net:
+                alert.resolved("pub:" + net, r["name"])
+    return last
 
 
 if __name__ == "__main__":
-    parts = tuple(sys.argv[1:]) or ("site", "google", "news", "social")
+    parts = tuple(sys.argv[1:]) or PARTS
     res = run(parts)
     for r in res["rows"]:
-        print(f"{ {'ok': '✓', 'warn': '!', 'broken': '✗', 'missing': '—'}[r['state']]} {r['name']}: {r['detail']}")
+        print(f"{ {'ok': '✓', 'warn': '!', 'broken': '✗', 'missing': '—', 'standby': '·'}[r['state']]} {r['name']}: {r['detail']}")
+    if parts == PARTS:
+        import alert
+        print("گزارش صبح:", "فرستاده شد" if alert.digest_if_due() else "امروز فرستاده شده یا هنوز وقتش نیست")

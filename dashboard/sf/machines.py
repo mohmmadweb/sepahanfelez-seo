@@ -29,7 +29,7 @@ SERVICES = [
     ("sepahanfelez-seo.timer", "زمان‌بند روزانه ۰۷:۱۵", "timer"),
     ("sepahanfelez-site.timer", "پنل سایت (تمدید شبانه‌روزی)، خبر و انتشار مقاله (ساعتی)", "timer"),
     ("sepahanfelez-checkup.timer", "بررسی روزانه‌ی همه‌ی اتصال‌ها (۰۷:۴۰)", "timer"),
-    ("sepahanfelez-social.timer", "صف شبکه‌ها و درایو (هر ۱۰ دقیقه ۷–۱۹)", "timer"),
+    ("sepahanfelez-social.timer", "صف شبکه‌ها و درایو (هر ۲ دقیقه ۷–۲۲)", "timer"),
     ("sepahanfelez-health.timer", "نگهبان سلامت (هر ۱۵ دقیقه)", "timer"),
 ]
 # The dashboard's address is served by Caddy (docker compose in ~/projects/sepahanfelez-seo/deploy/caddy, network host),
@@ -43,6 +43,13 @@ def _url_ok(url):
             return r.status == 200
     except Exception:                                                  # noqa: BLE001
         return False
+
+
+def _edge_local():
+    """Does Caddy on this machine answer for the dashboard's name (whatever the modem does)?"""
+    r = subprocess.run(["curl", "-s", "-m", "15", "-o", "/dev/null", "-w", "%{http_code}", "--resolve",
+                        "sepahanfelezseo.lenzit.ir:9444:127.0.0.1", SERVICES[1][0]], capture_output=True, text=True, check=False)
+    return r.stdout.strip() == "200"
 
 
 def _load():
@@ -170,12 +177,18 @@ def health():
 def watchdog():
     """Re-run once whatever failed or was missed today (not auth problems — those need a person)."""
     h = health()
+    try:                                                   # the morning report, if the 07:40 check could not reach Telegram
+        sys.path.insert(0, os.path.join(os.path.dirname(EDGE_COMPOSE.rstrip("/")), "..", "automation"))
+        import alert
+        alert.digest_if_due()
+    except Exception as exc:                               # noqa: BLE001
+        print("report:", exc)
     # the dashboard and its address; earlyoom can stop them under memory pressure from other projects
     restarted = []
     if _systemctl("sepahanfelez-dashboard.service", "ActiveState") != "active":
         subprocess.run(["systemctl", "--user", "restart", "sepahanfelez-dashboard.service"], timeout=60, check=False)
         restarted.append("sepahanfelez-dashboard.service")
-    if not _url_ok(SERVICES[1][0]):
+    if not _edge_local():                                  # Caddy itself; the modem's port is a person's job (checkup.edge)
         subprocess.run(["docker", "compose", "up", "-d", "caddy"], cwd=EDGE_COMPOSE, timeout=120, check=False)
         restarted.append("caddy")
     m = _load()
